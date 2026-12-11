@@ -148,7 +148,7 @@ try:
 except ImportError:  # pragma: no cover
     spawn_background = None
 
-__version__ = "4.3.5"
+__version__ = "4.3.6"
 
 # OneBot12 标准动作名：Bot API 无独立上传端点/分片接口（调用时返回 retcode=10002）
 UNSUPPORTED_STANDARD_ACTIONS = frozenset(
@@ -168,6 +168,23 @@ UNSUPPORTED_STANDARD_ACTIONS = frozenset(
 MIN_FRAMEWORK_VERSION = (2, 7, 1)
 
 REQUEST_CTX_TTL = 3600  # 请求上下文留存秒数，过期视同未留存
+
+# 日志脱敏：Bot API URL 中的 token 形如 bot<id>:<secret>，掩码后保留端点名
+TOKEN_MASK = "***"
+_BOT_TOKEN_PATTERN = re.compile(r"bot\d+:[A-Za-z0-9_-]+")
+
+
+def _mask_bot_token(text: Any, token: Optional[str] = None) -> str:
+    """掩码文本中的 Bot token
+
+    :param text: 待脱敏文本（URL / 响应 / 异常信息）
+    :param token: 已知账户 token（提供时按字面量替换，覆盖无 bot 前缀的回显）
+    :return: token 替换为 ``***`` 后的文本，其余内容原样保留
+    """
+    result = str(text)
+    if token:
+        result = result.replace(token, TOKEN_MASK)
+    return _BOT_TOKEN_PATTERN.sub(f"bot{TOKEN_MASK}", result)
 
 
 @dataclass
@@ -682,7 +699,7 @@ class TelegramAdapter(BaseAdapter):
                 return self._adapter._format_telegram_response(raw_response)
             except Exception as e:
                 self._reset_modifiers()
-                return self._adapter.make_error(message=str(e), raw=None)
+                return self._adapter.make_error(message=_mask_bot_token(e, bot.token), raw=None)
 
         async def _do_send(self, call: Dict) -> Dict:
             endpoint = call["endpoint"]
@@ -740,7 +757,7 @@ class TelegramAdapter(BaseAdapter):
                 return self._adapter._format_telegram_response(raw_response)
             except Exception as e:
                 self._reset_modifiers()
-                return self._adapter.make_error(message=str(e), raw=None)
+                return self._adapter.make_error(message=_mask_bot_token(e, bot.token), raw=None)
 
         async def _convert_ob12_to_telegram(self, message_segments: list, **kwargs) -> Union[Dict, List[Dict]]:
             text_parts = []
@@ -1472,10 +1489,10 @@ class TelegramAdapter(BaseAdapter):
             body = await resp.read()
         except Exception as e:
             self.logger.error(
-                i18n.t("telegram.download_error", error=str(e), default="下载 Telegram 文件失败: {error}")
+                i18n.t("telegram.download_error", error=_mask_bot_token(e, account.token), default="下载 Telegram 文件失败: {error}")
             )
             return self._file_action_echo(
-                self.make_error(retcode=33001, message=f"下载文件失败: {e}"), echo
+                self.make_error(retcode=33001, message=f"下载文件失败: {_mask_bot_token(e, account.token)}"), echo
             )
         response = self.make_response(
             status="ok",
@@ -1500,6 +1517,7 @@ class TelegramAdapter(BaseAdapter):
 
         不支持的标准动作返回 retcode=10002；Bot API 真实失败透传
         retcode=34100（原始响应保留在 telegram_raw）。
+        日志与错误信息中的 bot token 一律掩码为 ``***``。
 
         :param endpoint: Bot API 方法名（如 sendMessage）或标准动作名
         :param _account_id: 账户标识（旧参数名，与 params 内 account_id 双兼容）
@@ -1524,8 +1542,8 @@ class TelegramAdapter(BaseAdapter):
             resp = await client.post(url, json=params)
             raw_response = await resp.json()
 
-            self.logger.debug(i18n.t("telegram.api_request", url=url, default="Telegram API请求: {url}"))
-            self.logger.debug(i18n.t("telegram.api_response", response=raw_response, default="Telegram API响应: {response}"))
+            self.logger.debug(i18n.t("telegram.api_request", url=_mask_bot_token(url, account.token), default="Telegram API请求: {url}"))
+            self.logger.debug(i18n.t("telegram.api_response", response=_mask_bot_token(raw_response, account.token), default="Telegram API响应: {response}"))
 
             if not isinstance(raw_response, dict):
                 error_resp = self.make_error(
@@ -1543,10 +1561,11 @@ class TelegramAdapter(BaseAdapter):
             return response
 
         except Exception as e:
-            self.logger.error(i18n.t("telegram.api_call_failed", error=str(e), default="调用Telegram API失败: {error}"))
+            safe_error = _mask_bot_token(e, account.token)
+            self.logger.error(i18n.t("telegram.api_call_failed", error=safe_error, default="调用Telegram API失败: {error}"))
             error_resp = self.make_error(
                 retcode=33001,
-                message=i18n.t("telegram.api_error", error=str(e), default="API调用失败: {error}"),
+                message=i18n.t("telegram.api_error", error=safe_error, default="API调用失败: {error}"),
                 raw=None,
             )
             if echo:
@@ -1590,7 +1609,7 @@ class TelegramAdapter(BaseAdapter):
             except asyncio.CancelledError:
                 return
             except Exception as e:
-                self.logger.error(i18n.t("telegram.poll_updates_failed", name=account_name, error=e, default="Bot {name} 轮询更新失败: {error}"))
+                self.logger.error(i18n.t("telegram.poll_updates_failed", name=account_name, error=_mask_bot_token(e, account.token), default="Bot {name} 轮询更新失败: {error}"))
                 await asyncio.sleep(5)
 
     async def start(self):
