@@ -1,6 +1,5 @@
 import time
 from typing import Dict, Optional, List
-import uuid
 
 from ErisPulse.Core.Bases import BaseConverter
 

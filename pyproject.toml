@@ -16,3 +16,6 @@ telegram = "TelegramAdapter:TelegramAdapter"
 
 [tool.setuptools.packages.find]
 include = [ "TelegramAdapter" ]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F"]

@@ -1,0 +1,12 @@
+name: CI / 持续集成
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  ci:
+    uses: ErisPulse/.github/.github/workflows/adapter-ci.yml@main
+    with:
+      package: ErisPulse-TelegramAdapter
