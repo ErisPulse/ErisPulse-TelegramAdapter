@@ -148,7 +148,7 @@ try:
 except ImportError:  # pragma: no cover
     spawn_background = None
 
-__version__ = "4.3.6"
+__version__ = "4.3.7"
 
 # OneBot12 标准动作名：Bot API 无独立上传端点/分片接口（调用时返回 retcode=10002）
 UNSUPPORTED_STANDARD_ACTIONS = frozenset(
@@ -168,6 +168,22 @@ UNSUPPORTED_STANDARD_ACTIONS = frozenset(
 MIN_FRAMEWORK_VERSION = (2, 7, 1)
 
 REQUEST_CTX_TTL = 3600  # 请求上下文留存秒数，过期视同未留存
+
+# ==================== 协议行为参数（集中定义） ====================
+# 429 重试次数上限：call_api
+RATE_LIMIT_MAX_RETRIES = 3
+# 429 单次等待上限（秒）：retry_after / Retry-After 的钳制值
+RATE_LIMIT_MAX_WAIT = 60.0
+# 429 默认等待（秒）：响应未提供 retry_after / Retry-After 时的兜底值
+RATE_LIMIT_DEFAULT_WAIT = 1.0
+# 文本单条最大字符数：Send 对超限纯文本分片为多条 sendMessage
+TEXT_CHUNK_SIZE = 4096
+# 轮询失败重试间隔（秒）：_poll_updates
+POLL_RETRY_DELAY = 5.0
+# 轮询空闲间隔（秒）：_poll_updates
+POLL_IDLE_DELAY = 1.0
+# getUpdates 长轮询超时（秒）：_poll_updates
+POLL_LONG_TIMEOUT = 60
 
 # 日志脱敏：Bot API URL 中的 token 形如 bot<id>:<secret>，掩码后保留端点名
 TOKEN_MASK = "***"
@@ -760,6 +776,12 @@ class TelegramAdapter(BaseAdapter):
                 return self._adapter.make_error(message=_mask_bot_token(e, bot.token), raw=None)
 
         async def _convert_ob12_to_telegram(self, message_segments: list, **kwargs) -> Union[Dict, List[Dict]]:
+            """OneBot12 消息段 → Bot API 调用参数（单个调用 dict 或调用列表）
+
+            纯文本超过 ``TEXT_CHUNK_SIZE`` 字符时按上限顺序分片为多条
+            sendMessage（reply/键盘修饰仅作用首片，mention 实体按片切分偏移）；
+            富文本（parse_mode）与媒体段不分片。
+            """
             text_parts = []
             entities = []
             media_segment = None
@@ -861,10 +883,36 @@ class TelegramAdapter(BaseAdapter):
             else:
                 call = self._build_text_params(params, full_text, parse_mode, rich_text, entities)
 
-            if not extra_media_segments or "endpoint" not in call:
+            # 纯文本超过 TEXT_CHUNK_SIZE 分片为多条 sendMessage；
+            # 富文本（parse_mode）不分片，避免切分破坏标记结构
+            extra_text_calls = []
+            if (
+                not media_segment
+                and not rich_text
+                and "endpoint" in call
+                and len(full_text) > TEXT_CHUNK_SIZE
+            ):
+                text_calls = []
+                for start in range(0, len(full_text), TEXT_CHUNK_SIZE):
+                    end = start + TEXT_CHUNK_SIZE
+                    chunk_params = {**call["params"], "text": full_text[start:end]}
+                    if start > 0:
+                        # reply/键盘修饰仅作用于首片
+                        chunk_params.pop("reply_to_message_id", None)
+                        chunk_params.pop("reply_markup", None)
+                    chunk_entities = self._slice_entities(entities, start, end)
+                    if chunk_entities:
+                        chunk_params["entities"] = chunk_entities
+                    else:
+                        chunk_params.pop("entities", None)
+                    text_calls.append({"endpoint": "sendMessage", "params": chunk_params})
+                call = text_calls[0]
+                extra_text_calls = text_calls[1:]
+
+            if "endpoint" not in call:
                 return call
 
-            extra_calls = []
+            calls = [call, *extra_text_calls]
             for seg in extra_media_segments:
                 seg_params = {"chat_id": ctx["target_id"]}
                 if final_reply_id:
@@ -875,9 +923,28 @@ class TelegramAdapter(BaseAdapter):
                 extra_call = self._build_media_params(seg_params, seg, "", None, False)
                 if "endpoint" not in extra_call:
                     return extra_call
-                extra_calls.append(extra_call)
+                calls.append(extra_call)
 
-            return [call, *extra_calls]
+            return calls[0] if len(calls) == 1 else calls
+
+        @staticmethod
+        def _slice_entities(entities: list, start: int, end: int) -> list:
+            """按文本片区间切分 mention 实体，偏移换算为片内相对值
+
+            :param entities: 全文实体列表（offset/length 与文本同单位）
+            :param start: 片在全文中的起始偏移
+            :param end: 片在全文中的结束偏移（不含）
+            :return: [list] 片内实体列表（无交集时为空列表）
+            """
+            sliced = []
+            for ent in entities or []:
+                offset = ent.get("offset", 0)
+                length = ent.get("length", 0)
+                lo = max(offset, start)
+                hi = min(offset + length, end)
+                if hi > lo:
+                    sliced.append({**ent, "offset": lo - start, "length": hi - lo})
+            return sliced
 
         def _build_media_params(self, params: dict, media_segment: dict, caption: str, parse_mode: str, rich_text: bool) -> dict:
             seg_type = media_segment["type"]
@@ -1258,6 +1325,9 @@ class TelegramAdapter(BaseAdapter):
             "telegram.api_response": "Telegram API响应: {response}",
             "telegram.api_call_failed": "调用Telegram API失败: {error}",
             "telegram.api_error": "API调用失败: {error}",
+            "telegram.rate_limited": "Telegram API 限流(429)，{seconds}秒后重试（第 {attempt} 次）",
+            "telegram.update_missing_id": "Bot {name} 更新缺少有效 update_id，已跳过",
+            "telegram.dispatch_failed": "Bot {name} 更新 {update_id} 分发失败（不重发）: {error}",
             "telegram.fetch_updates_failed": "Bot {name} 获取更新失败: {message}",
             "telegram.poll_updates_failed": "Bot {name} 轮询更新失败: {error}",
             "telegram.bot_started_polling": "Bot {name} (bot_id: {bot_id}) 已启动（polling模式）",
@@ -1279,6 +1349,9 @@ class TelegramAdapter(BaseAdapter):
             "telegram.api_response": "Telegram API response: {response}",
             "telegram.api_call_failed": "Telegram API call failed: {error}",
             "telegram.api_error": "API call failed: {error}",
+            "telegram.rate_limited": "Telegram API rate limited (429), retrying in {seconds}s (attempt {attempt})",
+            "telegram.update_missing_id": "Bot {name} update missing valid update_id, skipped",
+            "telegram.dispatch_failed": "Bot {name} update {update_id} dispatch failed (not redelivered): {error}",
             "telegram.fetch_updates_failed": "Bot {name} failed to fetch updates: {message}",
             "telegram.poll_updates_failed": "Bot {name} poll updates failed: {error}",
             "telegram.bot_started_polling": "Bot {name} (bot_id: {bot_id}) started (polling mode)",
@@ -1511,12 +1584,43 @@ class TelegramAdapter(BaseAdapter):
             response["echo"] = echo
         return response
 
+    def _rate_limit_wait(self, resp, raw_response) -> float:
+        """解析 429 响应的退避等待秒数
+
+        优先读响应体 ``parameters.retry_after``（秒），其次读 ``Retry-After``
+        响应头（秒）；均缺失或非法时用 ``RATE_LIMIT_DEFAULT_WAIT``，结果钳制到
+        ``[0, RATE_LIMIT_MAX_WAIT]``。
+
+        :param resp: HTTP 响应对象（提供 headers）
+        :param raw_response: 解析后的响应体（可能非 dict）
+        :return: [float] 等待秒数
+        """
+        wait = None
+        if isinstance(raw_response, dict):
+            params = raw_response.get("parameters")
+            if isinstance(params, dict):
+                try:
+                    wait = float(params.get("retry_after"))
+                except (TypeError, ValueError):
+                    wait = None
+        if wait is None:
+            try:
+                wait = float(resp.headers.get("Retry-After"))
+            except (TypeError, ValueError, AttributeError):
+                wait = None
+        if wait is None or wait < 0:
+            wait = RATE_LIMIT_DEFAULT_WAIT
+        return min(wait, RATE_LIMIT_MAX_WAIT)
+
     async def call_api(self, endpoint: str, _account_id: str = None, **params):
         """
         调用 Telegram Bot API（标准文件动作前置拦截 + 原始方法透传）
 
         不支持的标准动作返回 retcode=10002；Bot API 真实失败透传
         retcode=34100（原始响应保留在 telegram_raw）。
+        HTTP 429 按 parameters.retry_after / Retry-After 退避重试，最多
+        ``RATE_LIMIT_MAX_RETRIES`` 次，单次等待封顶 ``RATE_LIMIT_MAX_WAIT``；
+        重试耗尽后按普通失败透传。
         日志与错误信息中的 bot token 一律掩码为 ``***``。
 
         :param endpoint: Bot API 方法名（如 sendMessage）或标准动作名
@@ -1539,8 +1643,20 @@ class TelegramAdapter(BaseAdapter):
         url = f"https://api.telegram.org/bot{account.token}/{endpoint}"
 
         try:
-            resp = await client.post(url, json=params)
-            raw_response = await resp.json()
+            for attempt in range(RATE_LIMIT_MAX_RETRIES + 1):
+                resp = await client.post(url, json=params)
+                raw_response = await resp.json()
+                if resp.status == 429 and attempt < RATE_LIMIT_MAX_RETRIES:
+                    wait = self._rate_limit_wait(resp, raw_response)
+                    self.logger.warning(
+                        i18n.t(
+                            "telegram.rate_limited", seconds=wait, attempt=attempt + 1,
+                            default="Telegram API 限流(429)，{seconds}秒后重试（第 {attempt} 次）",
+                        )
+                    )
+                    await asyncio.sleep(wait)
+                    continue
+                break
 
             self.logger.debug(i18n.t("telegram.api_request", url=_mask_bot_token(url, account.token), default="Telegram API请求: {url}"))
             self.logger.debug(i18n.t("telegram.api_response", response=_mask_bot_token(raw_response, account.token), default="Telegram API响应: {response}"))
@@ -1573,6 +1689,15 @@ class TelegramAdapter(BaseAdapter):
             return error_resp
 
     async def _poll_updates(self, account_name: str):
+        """getUpdates 长轮询循环（offset 先推进后分发，不重复投递）
+
+        投递口径（at-most-once）：每批更新到达后先把 offset 推进到批内最大
+        ``update_id + 1``，再逐条转换/分发；转换或分发异常仅记录日志，不重试、
+        不在后续轮询中重复投递该更新。缺失有效 ``update_id`` 的更新跳过并留痕。
+
+        :param account_name: [str] 账户名。
+        :return: [None] 无返回值；``self._running`` 为 False 时退出。
+        """
         account = self.accounts.get(account_name)
         converter = self._converters.get(account_name)
         if not account or not converter:
@@ -1582,35 +1707,44 @@ class TelegramAdapter(BaseAdapter):
 
         while self._running:
             try:
-                response = await self.call_api("getUpdates", _account_id=account_name, offset=offset, timeout=60)
+                response = await self.call_api("getUpdates", _account_id=account_name, offset=offset, timeout=POLL_LONG_TIMEOUT)
 
                 if response.get("status") != "ok":
                     self.logger.error(i18n.t("telegram.fetch_updates_failed", name=account_name, message=response.get('message'), default="Bot {name} 获取更新失败: {message}"))
-                    await asyncio.sleep(5)
+                    await asyncio.sleep(POLL_RETRY_DELAY)
                     continue
 
                 updates = response.get("data")
-                if updates:
+                if isinstance(updates, list) and updates:
+                    valid = []
                     for update in updates:
-                        update_id = update["update_id"]
-                        if update_id >= offset:
-                            offset = update_id + 1
-
-                        onebot_event = converter.convert(update)
-                        if onebot_event:
-                            if onebot_event.get("type") == "message":
-                                self._store_event_msg_id(onebot_event)
-                            elif onebot_event.get("type") == "request":
-                                self._register_request(onebot_event, account_name)
-                            onebot_event["self"]["account_id"] = account_name
-                            from ErisPulse.Core import adapter as adapter_mgr
-                            await adapter_mgr.emit(onebot_event)
-                await asyncio.sleep(1)
+                        update_id = update.get("update_id") if isinstance(update, dict) else None
+                        if not isinstance(update_id, int):
+                            self.logger.warning(i18n.t("telegram.update_missing_id", name=account_name, default="Bot {name} 更新缺少有效 update_id，已跳过"))
+                            continue
+                        valid.append((update_id, update))
+                    if valid:
+                        # offset 在分发前推进：分发失败的更新不会重复投递
+                        offset = max(offset, max(uid for uid, _ in valid) + 1)
+                    from ErisPulse.Core import adapter as adapter_mgr
+                    for update_id, update in valid:
+                        try:
+                            onebot_event = converter.convert(update)
+                            if onebot_event:
+                                if onebot_event.get("type") == "message":
+                                    self._store_event_msg_id(onebot_event)
+                                elif onebot_event.get("type") == "request":
+                                    self._register_request(onebot_event, account_name)
+                                onebot_event["self"]["account_id"] = account_name
+                                await adapter_mgr.emit(onebot_event)
+                        except Exception as e:
+                            self.logger.error(i18n.t("telegram.dispatch_failed", name=account_name, update_id=update_id, error=_mask_bot_token(e, account.token), default="Bot {name} 更新 {update_id} 分发失败（不重发）: {error}"))
+                await asyncio.sleep(POLL_IDLE_DELAY)
             except asyncio.CancelledError:
                 return
             except Exception as e:
                 self.logger.error(i18n.t("telegram.poll_updates_failed", name=account_name, error=_mask_bot_token(e, account.token), default="Bot {name} 轮询更新失败: {error}"))
-                await asyncio.sleep(5)
+                await asyncio.sleep(POLL_RETRY_DELAY)
 
     async def start(self):
         self._running = True

@@ -11,9 +11,11 @@ FAKE_SECRET = "AAFakeSecretForOfflineTests"
 
 
 class _StubResponse:
-    def __init__(self, payload=None, body=None):
+    def __init__(self, payload=None, body=None, status=200, headers=None):
         self._payload = payload
         self._body = body
+        self.status = status
+        self.headers = headers or {}
 
     async def json(self):
         return self._payload
