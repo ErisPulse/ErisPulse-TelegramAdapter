@@ -305,6 +305,8 @@ register_event_mixin("telegram", TelegramEventMixin)
 
 class TelegramAdapter(BaseAdapter):
 
+    min_sdk_version = "2.7.1"
+
     AccountConfigClass = TelegramAccountConfig
 
     class Send(BaseAdapter.Send):
