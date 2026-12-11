@@ -148,13 +148,12 @@ try:
 except ImportError:  # pragma: no cover
     spawn_background = None
 
-__version__ = "4.3.4"
+__version__ = "4.3.5"
 
-# OneBot12 标准动作名：Bot API 无独立文件资源登记/分片接口（调用时返回 retcode=10002）
+# OneBot12 标准动作名：Bot API 无独立上传端点/分片接口（调用时返回 retcode=10002）
 UNSUPPORTED_STANDARD_ACTIONS = frozenset(
     {
         "upload_file",
-        "get_file",
         "upload_file_fragmented",
         "upload_file_fragmented_prepare",
         "upload_file_fragmented_transfer",
@@ -1396,6 +1395,105 @@ class TelegramAdapter(BaseAdapter):
         resp["telegram_raw"] = raw_response
         return resp
 
+    @staticmethod
+    def _attachment_name(file_path: str) -> str:
+        """从 Bot API file_path 提取文件名"""
+        value = str(file_path or "").replace("\\", "/")
+        name = value.rsplit("/", 1)[-1]
+        return name or "file"
+
+    async def _handle_get_file(
+        self, account_name: str, account, params: Dict, echo: Optional[str]
+    ) -> dict:
+        """标准 get_file：经 getFile 解析 file_path 并返回下载地址或字节
+
+        Bot API 无独立上传端点；下载地址形如
+        ``https://api.telegram.org/file/bot<token>/<file_path>``。
+        ``type=url`` 返回该地址，``type=data`` 下载字节，``type=path``
+        无法提供本地路径（返回 10004）。
+
+        :param account_name: 账户名
+        :param account: 账户配置实例（提供 bot token）
+        :param params: 动作参数（file_id/type）
+        :param echo: 回显字段
+        :return: 标准响应（data.url 或 data.data）
+        """
+        file_id = str(params.get("file_id") or "")
+        get_type = str(params.get("type") or "url").lower()
+        if not file_id:
+            return self._file_action_echo(
+                self.make_error(retcode=10003, message="get_file 缺少 file_id"), echo
+            )
+        if get_type not in ("url", "data", "path"):
+            return self._file_action_echo(
+                self.make_error(retcode=10004, message=f"不支持的获取方式: {get_type}"),
+                echo,
+            )
+        if get_type == "path":
+            return self._file_action_echo(
+                self.make_error(
+                    retcode=10004,
+                    message="Bot API 远程文件不支持本地 path 获取",
+                ),
+                echo,
+            )
+
+        result = await self.call_api(
+            "getFile", _account_id=account_name, file_id=file_id
+        )
+        if result.get("status") != "ok":
+            return self._file_action_echo(result, echo)
+        data = result.get("data") or {}
+        file_path = str(data.get("file_path") or "")
+        if not file_path:
+            return self._file_action_echo(
+                self.make_error(
+                    retcode=34100, message="getFile 响应缺少 file_path", raw=result.get("telegram_raw")
+                ),
+                echo,
+            )
+
+        download_url = f"https://api.telegram.org/file/bot{account.token}/{file_path}"
+        name = self._attachment_name(file_path)
+        if get_type == "url":
+            response = self.make_response(
+                status="ok",
+                retcode=0,
+                data={"url": download_url, "name": name, "file_size": data.get("file_size")},
+                message_id="",
+                message="",
+                raw=result.get("telegram_raw"),
+            )
+            response["telegram_raw"] = result.get("telegram_raw")
+            return self._file_action_echo(response, echo)
+
+        try:
+            resp = await client.get(download_url)
+            body = await resp.read()
+        except Exception as e:
+            self.logger.error(
+                i18n.t("telegram.download_error", error=str(e), default="下载 Telegram 文件失败: {error}")
+            )
+            return self._file_action_echo(
+                self.make_error(retcode=33001, message=f"下载文件失败: {e}"), echo
+            )
+        response = self.make_response(
+            status="ok",
+            retcode=0,
+            data={"data": body, "name": name, "file_size": data.get("file_size")},
+            message_id="",
+            message="",
+            raw=result.get("telegram_raw"),
+        )
+        response["telegram_raw"] = result.get("telegram_raw")
+        return self._file_action_echo(response, echo)
+
+    def _file_action_echo(self, response: dict, echo: Optional[str]) -> dict:
+        """为文件动作响应补充 echo 字段"""
+        if echo:
+            response["echo"] = echo
+        return response
+
     async def call_api(self, endpoint: str, _account_id: str = None, **params):
         """
         调用 Telegram Bot API（标准文件动作前置拦截 + 原始方法透传）
@@ -1411,14 +1509,16 @@ class TelegramAdapter(BaseAdapter):
         """
         # 标准字段 account_id 与旧名 _account_id 双兼容（ApiDSL.Using 传标准名）
         account_id = params.pop("account_id", None) or _account_id
+        account_name, account = self._resolve_account(account_id)
+        echo = params.pop("echo", None)
+        if endpoint == "get_file":
+            return await self._handle_get_file(account_name, account, params, echo)
         if endpoint in UNSUPPORTED_STANDARD_ACTIONS:
             return self.make_error(
                 retcode=10002,
                 message=f"Telegram 适配器不支持的标准动作: {endpoint}",
             )
-        account_name, account = self._resolve_account(account_id)
         url = f"https://api.telegram.org/bot{account.token}/{endpoint}"
-        echo = params.pop("echo", None)
 
         try:
             resp = await client.post(url, json=params)
