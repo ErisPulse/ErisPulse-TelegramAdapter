@@ -148,7 +148,7 @@ try:
 except ImportError:  # pragma: no cover
     spawn_background = None
 
-__version__ = "4.3.7"
+__version__ = "4.3.8"
 
 # OneBot12 标准动作名：Bot API 无独立上传端点/分片接口（调用时返回 retcode=10002）
 UNSUPPORTED_STANDARD_ACTIONS = frozenset(
@@ -184,6 +184,10 @@ POLL_RETRY_DELAY = 5.0
 POLL_IDLE_DELAY = 1.0
 # getUpdates 长轮询超时（秒）：_poll_updates
 POLL_LONG_TIMEOUT = 60
+# 消息登记表容量（条）：_register_outbound_message / _store_event_msg_id 超限淘汰最旧
+MESSAGE_TARGETS_MAX = 800
+# 媒体上传 POST 超时（秒）：_upload_file_and_call_api
+UPLOAD_HTTP_TIMEOUT = 300
 
 # 日志脱敏：Bot API URL 中的 token 形如 bot<id>:<secret>，掩码后保留端点名
 TOKEN_MASK = "***"
@@ -661,8 +665,9 @@ class TelegramAdapter(BaseAdapter):
             if self._reply_message_id:
                 try:
                     params["reply_to_message_id"] = int(self._reply_message_id)
-                except (ValueError, TypeError):
-                    pass
+                except (ValueError, TypeError) as e:
+                    # 回复目标非整数时软降级为不带回复参数
+                    self._adapter.logger.debug(f"reply message_id 非整数，忽略回复参数 ({self._reply_message_id!r}): {e}")
             if self._protect_content:
                 params["protect_content"] = True
             if self._silent:
@@ -701,8 +706,9 @@ class TelegramAdapter(BaseAdapter):
             if self._reply_message_id:
                 try:
                     data.add_field("reply_to_message_id", str(int(self._reply_message_id)))
-                except (ValueError, TypeError):
-                    pass
+                except (ValueError, TypeError) as e:
+                    # 回复目标非整数时软降级为不带回复参数
+                    self._adapter.logger.debug(f"reply message_id 非整数，忽略回复参数 ({self._reply_message_id!r}): {e}")
             if self._protect_content:
                 data.add_field("protect_content", "true")
             if self._silent:
@@ -749,8 +755,9 @@ class TelegramAdapter(BaseAdapter):
             if self._reply_message_id and "reply_to_message_id" not in kwargs:
                 try:
                     kwargs["reply_to_message_id"] = int(self._reply_message_id)
-                except (ValueError, TypeError):
-                    pass
+                except (ValueError, TypeError) as e:
+                    # 回复目标非整数时软降级为不带回复参数
+                    self._adapter.logger.debug(f"reply message_id 非整数，忽略回复参数 ({self._reply_message_id!r}): {e}")
             if self._protect_content:
                 kwargs["protect_content"] = "true"
             if self._silent:
@@ -767,7 +774,7 @@ class TelegramAdapter(BaseAdapter):
                 data.add_field(key, json.dumps(value) if isinstance(value, (dict, list)) else str(value))
 
             try:
-                resp = await client.post(url, data=data, timeout=300)
+                resp = await client.post(url, data=data, timeout=UPLOAD_HTTP_TIMEOUT)
                 raw_response = await resp.json()
                 self._reset_modifiers()
                 return self._adapter._format_telegram_response(raw_response)
@@ -813,8 +820,9 @@ class TelegramAdapter(BaseAdapter):
                     if msg_id:
                         try:
                             reply_message_id = int(msg_id)
-                        except (ValueError, TypeError):
-                            pass
+                        except (ValueError, TypeError) as e:
+                            # 回复目标非整数时软降级为不带回复参数
+                            self._adapter.logger.debug(f"reply 段 message_id 非整数，忽略回复参数 ({msg_id!r}): {e}")
 
                 elif seg_type == "markdown":
                     text_parts.append(data.get("markdown", ""))
@@ -865,8 +873,9 @@ class TelegramAdapter(BaseAdapter):
             if final_reply_id and "reply_to_message_id" not in params:
                 try:
                     params["reply_to_message_id"] = int(final_reply_id)
-                except (ValueError, TypeError):
-                    pass
+                except (ValueError, TypeError) as e:
+                    # 回复目标非整数时软降级为不带回复参数
+                    self._adapter.logger.debug(f"reply message_id 非整数，忽略回复参数 ({final_reply_id!r}): {e}")
 
             if media_segment and media_segment["type"] == "sticker":
                 sticker_file = media_segment["data"].get("file_id") or media_segment["data"].get("file", b"")
@@ -918,8 +927,9 @@ class TelegramAdapter(BaseAdapter):
                 if final_reply_id:
                     try:
                         seg_params["reply_to_message_id"] = int(final_reply_id)
-                    except (ValueError, TypeError):
-                        pass
+                    except (ValueError, TypeError) as e:
+                        # 回复目标非整数时软降级为不带回复参数
+                        self._adapter.logger.debug(f"reply message_id 非整数，忽略回复参数 ({final_reply_id!r}): {e}")
                 extra_call = self._build_media_params(seg_params, seg, "", None, False)
                 if "endpoint" not in extra_call:
                     return extra_call
@@ -1263,7 +1273,9 @@ class TelegramAdapter(BaseAdapter):
             from importlib.metadata import version as _pkg_version
 
             raw = _pkg_version("ErisPulse")
-        except Exception:
+        except Exception as e:
+            # 框架未以分发包安装时取不到版本，跳过版本提示
+            self._get_logger().debug(f"读取框架版本失败，跳过版本提示: {e}")
             return
         try:
             if self._parse_version(raw) < MIN_FRAMEWORK_VERSION:
@@ -1273,8 +1285,9 @@ class TelegramAdapter(BaseAdapter):
                     "（BaseConverter / Api DSL / Request DSL / spawn_background 等特性），"
                     "部分功能可能不可用，建议升级框架"
                 )
-        except Exception:
-            pass
+        except Exception as e:
+            # 版本比较失败不阻断加载，仅放弃过低版本提示
+            self._get_logger().debug(f"框架版本比较失败，跳过版本提示: {e}")
 
     def _migrate_legacy_config(self):
         """将旧版扁平配置（[Telegram_Adapter] token=...）迁移到 accounts 结构"""
@@ -1307,8 +1320,9 @@ class TelegramAdapter(BaseAdapter):
                 "telegram.token.ph": "Enter your Telegram Bot Token",
                 "telegram.group.basic": "Basic Settings",
             }, domain="telegram")
-        except Exception:
-            pass
+        except Exception as e:
+            # best-effort：旧框架无配置 i18n 注册 API 时跳过，配置字段描述用声明默认值
+            self._get_logger().debug(f"注册配置字段 i18n 失败: {e}")
 
         zh_CN = {
             "telegram.bot_id_pending": "待确认",
@@ -1361,8 +1375,9 @@ class TelegramAdapter(BaseAdapter):
         try:
             i18n.register("zh-CN", zh_CN, domain="telegram")
             i18n.register("en", en, domain="telegram")
-        except Exception:
-            pass
+        except Exception as e:
+            # best-effort：i18n 注册失败不阻断加载，日志消息用 default 兜底文本
+            self._get_logger().debug(f"注册日志消息 i18n 失败: {e}")
 
     def _get_bot_id(self, account_name: str) -> str:
         return self._bot_ids.get(account_name, "")
@@ -1392,7 +1407,7 @@ class TelegramAdapter(BaseAdapter):
         chat_id = str(send_context.get("target_id", ""))
         if msg_id and chat_id:
             self._message_targets[msg_id] = chat_id
-            while len(self._message_targets) > 800:
+            while len(self._message_targets) > MESSAGE_TARGETS_MAX:
                 self._message_targets.pop(next(iter(self._message_targets)), None)
 
     def _store_event_msg_id(self, event: dict):
@@ -1403,7 +1418,7 @@ class TelegramAdapter(BaseAdapter):
         chat_id = event.get("group_id") or event.get("channel_id") or event.get("user_id", "")
         if chat_id:
             self._message_targets[msg_id] = str(chat_id)
-            while len(self._message_targets) > 800:
+            while len(self._message_targets) > MESSAGE_TARGETS_MAX:
                 self._message_targets.pop(next(iter(self._message_targets)), None)
 
     def _register_request(self, event: dict, account_name: str):
@@ -1741,6 +1756,8 @@ class TelegramAdapter(BaseAdapter):
                             self.logger.error(i18n.t("telegram.dispatch_failed", name=account_name, update_id=update_id, error=_mask_bot_token(e, account.token), default="Bot {name} 更新 {update_id} 分发失败（不重发）: {error}"))
                 await asyncio.sleep(POLL_IDLE_DELAY)
             except asyncio.CancelledError:
+                # shutdown 取消轮询任务属正常停止路径
+                self.logger.debug(f"Bot {account_name} 轮询任务已取消")
                 return
             except Exception as e:
                 self.logger.error(i18n.t("telegram.poll_updates_failed", name=account_name, error=_mask_bot_token(e, account.token), default="Bot {name} 轮询更新失败: {error}"))
@@ -1764,8 +1781,9 @@ class TelegramAdapter(BaseAdapter):
                     me_data = me["data"]
                     bot_id = str(me_data.get("id", "")) or bot_id
                     converter._bot_username = me_data.get("username", "")
-            except Exception:
-                pass
+            except Exception as e:
+                # getMe 失败不阻断启动，bot_id 回退 token 推导值
+                self.logger.debug(f"Bot {account_name} getMe 失败，bot_id 回退 token 推导值: {_mask_bot_token(e, account.token)}")
 
             if bot_id:
                 converter.bot_id = bot_id
@@ -1796,12 +1814,14 @@ class TelegramAdapter(BaseAdapter):
         for account_name, account in self.enabled_accounts.items():
             try:
                 await self.emit_meta("disconnect", self._get_bot_id(account_name))
-            except Exception:
-                pass
+            except Exception as e:
+                # best-effort：disconnect 元事件发射失败不阻断后续资源清理
+                self.logger.debug(f"Bot {account_name} 关闭时发射 disconnect 元事件失败: {e}")
 
         try:
             unregister_platform_event_methods("telegram")
-        except Exception:
-            pass
+        except Exception as e:
+            # best-effort：旧框架无注销 API 或已注销时跳过
+            self.logger.debug(f"注销 telegram 平台事件扩展方法失败: {e}")
 
         self.logger.info(i18n.t("telegram.adapter_shutdown", default="Telegram适配器已关闭"))
