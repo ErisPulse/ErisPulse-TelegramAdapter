@@ -148,7 +148,7 @@ try:
 except ImportError:  # pragma: no cover
     spawn_background = None
 
-__version__ = "4.3.8"
+__version__ = "4.3.9"
 
 # OneBot12 标准动作名：Bot API 无独立上传端点/分片接口（调用时返回 retcode=10002）
 UNSUPPORTED_STANDARD_ACTIONS = frozenset(
