@@ -148,7 +148,22 @@ try:
 except ImportError:  # pragma: no cover
     spawn_background = None
 
-__version__ = "4.3.3"
+__version__ = "4.3.4"
+
+# OneBot12 标准动作名：Bot API 无独立文件资源登记/分片接口（调用时返回 retcode=10002）
+UNSUPPORTED_STANDARD_ACTIONS = frozenset(
+    {
+        "upload_file",
+        "get_file",
+        "upload_file_fragmented",
+        "upload_file_fragmented_prepare",
+        "upload_file_fragmented_transfer",
+        "upload_file_fragmented_finish",
+        "get_file_fragmented",
+        "get_file_fragmented_prepare",
+        "get_file_fragmented_transfer",
+    }
+)
 
 # 软依赖的框架最低版本（运行时检测，仅提示不强制）
 MIN_FRAMEWORK_VERSION = (2, 7, 1)
@@ -1382,8 +1397,25 @@ class TelegramAdapter(BaseAdapter):
         return resp
 
     async def call_api(self, endpoint: str, _account_id: str = None, **params):
-                # 标准字段 account_id 与旧名 _account_id 双兼容（ApiDSL.Using 传标准名）
+        """
+        调用 Telegram Bot API（标准文件动作前置拦截 + 原始方法透传）
+
+        不支持的标准动作返回 retcode=10002；Bot API 真实失败透传
+        retcode=34100（原始响应保留在 telegram_raw）。
+
+        :param endpoint: Bot API 方法名（如 sendMessage）或标准动作名
+        :param _account_id: 账户标识（旧参数名，与 params 内 account_id 双兼容）
+        :param params: 方法参数
+        :return: 标准响应字典（status / retcode / data / message_id / message）
+        :raises ValueError: 无可用账户时由账户解析抛出
+        """
+        # 标准字段 account_id 与旧名 _account_id 双兼容（ApiDSL.Using 传标准名）
         account_id = params.pop("account_id", None) or _account_id
+        if endpoint in UNSUPPORTED_STANDARD_ACTIONS:
+            return self.make_error(
+                retcode=10002,
+                message=f"Telegram 适配器不支持的标准动作: {endpoint}",
+            )
         account_name, account = self._resolve_account(account_id)
         url = f"https://api.telegram.org/bot{account.token}/{endpoint}"
         echo = params.pop("echo", None)
